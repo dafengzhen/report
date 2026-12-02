@@ -1,29 +1,26 @@
-import type { ReporterPlugin } from '../core/types.js';
+import type { Context, Processor } from '../core/types.js';
 
 /** Masks matching field names in plain objects and arrays within data and context. */
-export function createRedactionPlugin(fields: readonly string[]): ReporterPlugin {
+export function redact(fields: readonly string[]): Processor {
   const keys = new Set(fields.map((field) => field.toLowerCase()));
 
-  return {
-    beforeSend(record) {
-      if (keys.size === 0) {
-        return record;
-      }
+  if (keys.size === 0) {
+    return (record) => record;
+  }
 
-      const seen = new WeakMap<object, object>();
-      return {
-        ...record,
-        ...(record.context === undefined
-          ? {}
-          : { context: redact(record.context, keys, seen) as typeof record.context }),
-        ...(record.data === undefined ? {} : { data: redact(record.data, keys, seen) }),
-      };
-    },
-    name: 'redaction',
+  return (record) => {
+    const seen = new WeakMap<object, object>();
+    return {
+      ...record,
+      ...(record.context === undefined
+        ? {}
+        : { context: redactValue(record.context, keys, seen) as Context }),
+      ...(record.data === undefined ? {} : { data: redactValue(record.data, keys, seen) }),
+    };
   };
 }
 
-function redact(value: unknown, keys: Set<string>, seen: WeakMap<object, object>): unknown {
+function redactValue(value: unknown, keys: Set<string>, seen: WeakMap<object, object>): unknown {
   if (typeof value !== 'object' || value === null) {
     return value;
   }
@@ -49,7 +46,7 @@ function redact(value: unknown, keys: Set<string>, seen: WeakMap<object, object>
     Object.defineProperty(copy, key, {
       configurable: true,
       enumerable: true,
-      value: keys.has(key.toLowerCase()) ? '[REDACTED]' : redact(source[key], keys, seen),
+      value: keys.has(key.toLowerCase()) ? '[REDACTED]' : redactValue(source[key], keys, seen),
       writable: true,
     });
   }

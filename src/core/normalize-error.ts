@@ -28,6 +28,17 @@ export function safeToString(value: unknown): string {
   }
 }
 
+export function toError(value: unknown): Error {
+  try {
+    if (value instanceof Error) {
+      return value;
+    }
+  } catch {
+    // A thrown proxy can fail the prototype check.
+  }
+  return new Error(safeToString(value));
+}
+
 function normalizeCause(value: unknown, seen: Set<Error>): unknown {
   if (value instanceof Error) {
     return seen.has(value) ? '[Circular error cause]' : normalizeNativeError(value, seen);

@@ -1,160 +1,151 @@
 import { describe, expect, it, vi } from 'vitest';
 
-import type { ReportRecord } from '../index.js';
+import type { Processor, Transport } from '../index.js';
 
 import { createReporter, normalizeError } from '../index.js';
 
-describe('report names', () => {
-  it('preserves the existing names by default', async () => {
-    const send = vi.fn<(record: ReportRecord) => Promise<void>>(async () => {});
-    const reporter = createReporter({ transport: { send } });
+describe('reporter', () => {
+  it('ships typed event, log, error, and custom records', async () => {
+    const transport = vi.fn<Transport>();
+    const reporter = createReporter({ app: { name: 'store' }, environment: 'test', transport });
 
-    await reporter.event('checkout_started');
-    await reporter.error(new Error('checkout failed'));
-    await reporter.log('warn', 'checkout is slow');
-    await reporter.report('checkout_finished');
+    const event = await reporter.event('opened', { data: { count: 1 } });
+    await reporter.log('warn', 'Slow checkout');
+    await reporter.error(new Error('Declined'), { level: 'fatal', name: 'payment_declined' });
+    await reporter.send({ name: 'custom', type: 'custom' });
 
-    expect(send.mock.calls.map(([record]) => record.name)).toEqual([
-      'checkout_started',
-      'error',
-      'log',
-      'checkout_finished',
+    expect(transport.mock.calls.map(([records]) => records[0])).toMatchObject([
+      {
+        app: { name: 'store' },
+        data: { count: 1 },
+        environment: 'test',
+        name: 'opened',
+        type: 'event',
+      },
+      { level: 'warn', message: 'Slow checkout', name: 'log', type: 'log' },
+      {
+        error: { message: 'Declined', name: 'Error' },
+        level: 'fatal',
+        name: 'payment_declined',
+        type: 'error',
+      },
+      { name: 'custom', type: 'custom' },
+    ]);
+    expect(event).toEqual({ id: transport.mock.calls[0]?.[0][0]?.id, status: 'sent' });
+    expect(transport.mock.calls[0]?.[0][0]?.timestamp).toBeGreaterThan(0);
+  });
+
+  it('merges scoped context and tags without mutating siblings or source values', async () => {
+    const transport = vi.fn<Transport>();
+    const tags = ['app'];
+    const defaults = { region: 'default', version: 1 };
+    const reporter = createReporter({ context: defaults, tags, transport });
+    const child = reporter.child({
+      context: { region: 'child', requestId: 'r1' },
+      tags: ['child'],
+    });
+    tags.push('later');
+    defaults.version = 2;
+
+    await child.event('scoped', { context: { region: 'event' }, tags: ['child', 'event'] });
+    await child.child({ context: { requestId: 'r2' } }).event('nested');
+    await reporter.event('root');
+
+    expect(transport.mock.calls.map(([records]) => records[0])).toMatchObject([
+      {
+        context: { region: 'event', requestId: 'r1', version: 1 },
+        tags: ['app', 'child', 'event'],
+      },
+      { context: { region: 'child', requestId: 'r2', version: 1 }, tags: ['app', 'child'] },
+      { context: { region: 'default', version: 1 }, tags: ['app'] },
     ]);
   });
 
-  it('uses the final report type for standard names before running hooks', async () => {
-    const beforeSend = vi.fn<(record: ReportRecord) => ReportRecord>((record) => record);
-    const send = vi.fn<(record: ReportRecord) => Promise<void>>(async () => {});
-    const reporter = createReporter({ beforeSend, nameFormat: 'standard', transport: { send } });
+  it('runs a fixed processor chain in order and retains the report identity', async () => {
+    const transport = vi.fn<Transport>();
+    const processors: Processor[] = [
+      (record) => ({ ...record, id: 'rewritten', name: `store.${record.name}` }),
+      async (record) => ({ ...record, name: `${record.name}.v1`, timestamp: 0 }),
+    ];
+    const reporter = createReporter({ processors, transport });
+    processors.push(() => null);
 
-    await reporter.event('checkout_started', undefined, { type: 'analytics' });
-
-    const expected = expect.objectContaining({
-      name: 'analytics.checkout_started',
-      type: 'analytics',
-    });
-    expect(beforeSend).toHaveBeenCalledWith(expected);
-    expect(send).toHaveBeenCalledWith(expected);
+    const outcome = await reporter.event('opened');
+    const record = transport.mock.calls[0]?.[0][0];
+    expect(record).toMatchObject({ name: 'store.opened.v1', type: 'event' });
+    expect(record?.timestamp).toBeGreaterThan(0);
+    expect(record?.id).not.toBe('rewritten');
+    expect(outcome).toEqual({ id: record?.id, status: 'sent' });
   });
 
-  it('supports a custom formatter and an explicit per-report name', async () => {
-    const nameFormat = vi.fn<(name: string, type: string) => string>(
-      (name, type) => `storefront/${type}/${name}`,
-    );
-    const send = vi.fn<(record: ReportRecord) => Promise<void>>(async () => {});
-    const reporter = createReporter({ nameFormat, transport: { send } });
+  it('returns failed outcomes for invalid names and isolates observer failures', async () => {
+    const transport = vi.fn<Transport>();
+    const onResult = vi.fn<() => Promise<void>>(async () => {
+      throw new Error('observer');
+    });
+    const reporter = createReporter({ onResult, transport });
 
-    await reporter.report('checkout_started');
-    await reporter.error(new Error('checkout failed'), undefined, { name: 'payment_declined' });
-    await reporter.log('warn', 'checkout is slow', undefined, { name: 'checkout_slow' });
+    const outcome = await reporter.log('info', 'Started', { name: ' ' });
+    expect(outcome).toMatchObject({
+      error: new TypeError('Report name must be a non-empty string.'),
+      status: 'failed',
+    });
+    expect(onResult).toHaveBeenCalledWith(outcome);
+    expect(transport).not.toHaveBeenCalled();
+  });
 
-    expect(nameFormat.mock.calls).toEqual([['checkout_started', 'custom']]);
-    expect(send.mock.calls.map(([record]) => record.name)).toEqual([
-      'storefront/custom/checkout_started',
-      'payment_declined',
-      'checkout_slow',
+  it('shares pause and close state across child scopes and drains work already accepted', async () => {
+    const transport = vi.fn<Transport>();
+    const reporter = createReporter({ batch: {}, enabled: false, transport });
+    const child = reporter.child({ tags: ['scope'] });
+    await expect(child.event('disabled')).resolves.toEqual({
+      reason: 'disabled',
+      status: 'skipped',
+    });
+
+    reporter.setEnabled(true);
+    const pending = child.event('accepted');
+    reporter.setEnabled(false);
+    const closed = reporter.close();
+    expect(reporter.close()).toBe(closed);
+    await expect(reporter.event('closed')).resolves.toEqual({
+      reason: 'closed',
+      status: 'skipped',
+    });
+    await closed;
+
+    await expect(pending).resolves.toMatchObject({ status: 'sent' });
+    expect(transport).toHaveBeenCalledWith([
+      expect.objectContaining({ name: 'accepted', tags: ['scope'] }),
     ]);
   });
 
-  it('rejects blank names from both custom formatters and explicit overrides', async () => {
-    const send = vi.fn<() => Promise<void>>(async () => {});
-    const reporter = createReporter({ nameFormat: () => ' ', transport: { send } });
-
-    await expect(reporter.event('ready')).rejects.toThrow(
-      'Report name must be a non-empty string.',
-    );
-    await expect(reporter.log('info', 'ready', undefined, { name: ' ' })).rejects.toThrow(
-      'Report name must be a non-empty string.',
-    );
-    expect(send).not.toHaveBeenCalled();
-  });
-});
-
-describe('reporter lifecycle', () => {
-  it('keeps hook order stable when a running hook removes itself and adds another plugin', async () => {
-    const calls: string[] = [];
-    const reporter = createReporter({ transport: { send: async () => {} } });
-    const remove = reporter.use({
-      beforeSend(record) {
-        calls.push('first');
-        remove();
-        reporter.use({
-          beforeSend(next) {
-            calls.push('new');
-            return next;
-          },
-          name: 'new',
-        });
-        return record;
-      },
-      name: 'first',
-    });
-    reporter.use({
-      afterSend() {
-        calls.push('after');
-      },
-      beforeSend(record) {
-        calls.push('second');
-        return record;
-      },
-      name: 'second',
-    });
-
-    await reporter.event('one');
-    expect(calls).toEqual(['first', 'second', 'after']);
-    await reporter.event('two');
-    expect(calls).toEqual(['first', 'second', 'after', 'second', 'new', 'after']);
-  });
-
-  it('reserves names during setup and releases a name if setup fails', () => {
-    const reporter = createReporter({ transport: { send: async () => {} } });
-    expect(() =>
-      reporter.use({
-        name: 'reserved',
-        setup(instance) {
-          instance.use({ name: 'reserved' });
-        },
-      }),
-    ).toThrow('A plugin named "reserved" is already registered.');
-
-    expect(() => reporter.use({ name: 'reserved' })).not.toThrow();
-  });
-
-  it('skips a pending report when the reporter is destroyed before transport starts', async () => {
-    const send = vi.fn<() => Promise<void>>(async () => {});
-    const cleanup = vi.fn<() => void>();
-    const reporter = createReporter({ transport: { send } });
-    const remove = reporter.use({
-      beforeSend: (record) => record,
-      name: 'plugin',
-      setup: () => cleanup,
-    });
-
-    const pending = reporter.event('ready');
-    await reporter.destroy();
-    remove();
-
-    await expect(pending).resolves.toMatchObject({ reason: 'destroyed', status: 'skipped' });
-    expect(send).not.toHaveBeenCalled();
-    expect(cleanup).toHaveBeenCalledOnce();
-  });
-
-  it('reports a failed send even when the thrown value cannot be converted to a string', async () => {
+  it('reports processor and transport failures even when thrown values cannot be converted to strings', async () => {
     const reporter = createReporter({
-      transport: {
-        async send() {
-          throw Object.create(null);
+      processors: [
+        (record) => {
+          if (record.name === 'processor') {
+            throw 'processing failed';
+          }
+          return record;
         },
+      ],
+      transport() {
+        throw Object.create(null);
       },
     });
 
-    await expect(reporter.event('ready')).resolves.toMatchObject({
+    await expect(reporter.event('processor')).resolves.toMatchObject({
+      error: new Error('processing failed'),
+      status: 'failed',
+    });
+    await expect(reporter.event('transport')).resolves.toMatchObject({
       error: new Error('[Unserializable value]'),
       status: 'failed',
     });
   });
 
-  it('normalizes circular error causes without replacing the original error', () => {
+  it('normalizes circular error causes and thrown values', () => {
     const root = new Error('root');
     const child = new Error('child', { cause: root });
     root.cause = child;
@@ -163,5 +154,10 @@ describe('reporter lifecycle', () => {
       cause: { cause: '[Circular error cause]', message: 'child' },
       message: 'root',
     });
+    expect(normalizeError({ status: 503 })).toEqual({
+      message: '{"status":503}',
+      name: 'NonErrorObject',
+    });
+    expect(normalizeError('offline')).toEqual({ message: 'offline', name: 'NonErrorThrown' });
   });
 });

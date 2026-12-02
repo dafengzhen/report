@@ -3,7 +3,7 @@
 [![GitHub License](https://img.shields.io/github/license/dafengzhen/report?color=blue)](https://github.com/dafengzhen/report)
 [![npm version](https://img.shields.io/npm/v/@dafengzhen/report)](https://www.npmjs.com/package/@dafengzhen/report)
 
-[简体中文](./README.zh.md)
+[中文](./README.zh.md)
 
 A lightweight TypeScript library for reporting events, logs, and errors in browsers, Node.js, and WeChat Mini Programs.
 
@@ -11,95 +11,84 @@ A lightweight TypeScript library for reporting events, logs, and errors in brows
 npm install @dafengzhen/report
 ```
 
-## Usage
+## Quick start
 
 ```ts
-import {
-  createContextPlugin,
-  createFetchTransport,
-  createFilterPlugin,
-  createRedactionPlugin,
-  createReporter,
-} from '@dafengzhen/report';
+import { createReporter, fetchTransport, minLevel, redact } from '@dafengzhen/report';
 
 const reporter = createReporter({
-  transport: createFetchTransport({ url: 'https://example.com/reports' }),
+  context: { service: 'storefront' },
+  processors: [minLevel('info'), redact(['token', 'authorization'])],
+  transport: fetchTransport('https://example.com/reports'),
 });
 
-reporter.use(createFilterPlugin((record) => record.level !== 'debug'));
-reporter.use(createContextPlugin({ service: 'storefront' }));
-reporter.use(createRedactionPlugin(['token', 'authorization']));
-
-await reporter.event('checkout_started', { cartSize: 2 });
+const result = await reporter.event('checkout_started', { data: { cartSize: 2 } });
+if (result.status === 'failed') {
+  console.error(result.error);
+}
 ```
 
-## WeChat Mini Programs
-
-Use `wechatRequestTransport()` to send reports through `wx.request`. It sends JSON with `POST` by default. Use an HTTPS endpoint and add its domain to the Mini Program's `request` allowlist in the WeChat admin console.
+## Submitting reports
 
 ```ts
-import { createReporter, wechatRequestTransport } from '@dafengzhen/report';
+const checkout = reporter.child({ context: { requestId: 'req-123' }, tags: ['checkout'] });
 
-const reporter = createReporter({
-  transport: wechatRequestTransport({ url: 'https://example.com/reports' }),
-});
-
-await reporter.event('checkout_started', { cartSize: 2 });
+await checkout.event('cart_loaded', { data: { cartSize: 2 } });
+await checkout.log('warn', 'Payment is slow', { data: { elapsedMs: 1500 } });
+await checkout.error(new Error('Card declined'), { name: 'payment_declined' });
+await checkout.send({ name: 'inventory_snapshot', type: 'custom', data: { remaining: 4 } });
 ```
 
-Set `headers` to supply request headers, `timeout` to set a timeout in milliseconds, or `batch` to enable batching. Reports return `failed` on network errors and non-2xx responses.
+- Every submission accepts `data`, `context`, and `tags`. Context merges from the root through each child and then the submission, with the last value winning for each key. Tags are deduplicated in the same order. Child scopes share the root reporter's processors, batching, and lifecycle.
+- Each record has `id`, `timestamp` (Unix milliseconds), `type`, and `name`. Logs have a `level` and `message`. Errors have a `level` and normalized `error`. The default names for logs and errors are `log` and `error`. Set `name` in the options to override them. Set `app` or `environment` on the reporter to include it in every record.
+- Submissions resolve to `sent`, `skipped`, or `failed`. Skips include a `reason` (`filtered`, `disabled`, or `closed`). Failures include an `error`. Set `onResult(result)` to observe outcomes independently of delivery. `setEnabled(false)` pauses new submissions and `setEnabled(true)` resumes them until the reporter is closed.
 
-## Batch reporting
-
-Pass `batch` to `createFetchTransport()` or `wechatRequestTransport()` to send several records in one request. The default request body is a JSON array of records. Set `batch.serialize` if your endpoint expects a different format.
+## Batching and shutdown
 
 ```ts
 const reporter = createReporter({
-  transport: createFetchTransport({
-    batch: { intervalMs: 1000, maxSize: 10 },
-    url: 'https://example.com/reports',
-  }),
+  batch: { intervalMs: 1000, maxSize: 10 },
+  transport: fetchTransport('https://example.com/reports'),
 });
 
-const reports = [reporter.event('checkout_started'), reporter.log('info', 'Cart loaded')];
+const submissions = [reporter.event('checkout_started'), reporter.log('info', 'Cart loaded')];
 await reporter.flush();
-const results = await Promise.all(reports);
+const results = await Promise.all(submissions);
 ```
 
-- A batch sends when it reaches `maxSize` (default 10) or `intervalMs` (default 1000) elapses after its first record enters the queue.
-- `flush()` sends the records already queued and waits for in-flight batches. Reports still running asynchronous `beforeSend` hooks enter the queue once those hooks finish.
-- Each report promise settles with its send result. A failed request marks every record in that batch as `failed` and rejects any `flush()` waiting for it.
-- `destroy()` clears the timer and discards queued records, which resolve as `failed`. Batches already dispatched settle with their request results.
+- With `batch` omitted, the transport receives one record per call. Set `batch: {}` to send up to ten reports together, with a one-second timer starting when the first record enters the batch. Submissions settle after their batch is delivered.
+- `flush()` waits for submissions pending when called, including records still in processors and batches already in flight. `close()` stops accepting submissions immediately and drains the same pending work. Concurrent calls to `close()` share one promise.
+- Both `flush()` and `close()` wait for those submissions to settle, then reject with the first failed submission's error. Earlier completed failures remain available through their individual results or `onResult`.
 
-## Report names
+## Processors
 
-By default, `event()` and `report()` use the supplied name, while `error()` and `log()` use `error` and `log` respectively.
+Processors run in the configured order for each report. Return a record to continue or `null` to stop. You can also return a promise. Place `redact()` after processors that add fields to `data` or `context`.
 
-- Set `nameFormat: 'standard'` in `createReporter()` to use `<type>.<name>`, such as `event.checkout_started`.
-- Set `` nameFormat: (name, type) => `${type}/${name}` `` to use a custom format.
-- Pass `{ name: 'payment_declined' }` in the options for an individual report to set its final name directly. This takes precedence over `nameFormat`.
+| Processor                             | Behavior                                                                                                                                 |
+| ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `filter(predicate)`                   | Keeps reports for which the predicate returns `true`.                                                                                    |
+| `minLevel(level)`                     | Filters logs below the given level, ordered `debug`, `info`, `warn`, `error`, `fatal`.                                                   |
+| `redact(fields)`                      | Masks case-insensitive field matches in plain objects and arrays in `data` and `context`.                                                |
+| `sample(rate)`                        | Independently keeps reports with a probability from `0` to `1`.                                                                          |
+| `rateLimit({ maxReports, windowMs })` | Allows up to `maxReports` per fixed window starting with the first report at this processor. Create one processor per independent quota. |
 
-## Built-in plugins
+## Transports
 
-| Factory                                           | Behavior                                                                                                                                                                                           |
-| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `createFilterPlugin(predicate)`                   | Keeps reports when the sync or async predicate returns `true`.                                                                                                                                     |
-| `createSamplingPlugin(rate)`                      | Samples each report independently. The rate ranges from `0` (drop all) to `1` (keep all).                                                                                                          |
-| `createContextPlugin(defaults)`                   | Adds defaults. Context set on the reporter takes precedence, and per-report context has the highest priority.                                                                                      |
-| `createRedactionPlugin(fields)`                   | Matches field names case-insensitively and replaces values with `[REDACTED]` in plain objects and arrays inside `data` and `context`. Register it after plugins that add fields to those payloads. |
-| `createLogLevelPlugin(minLevel)`                  | Keeps logs at or above the minimum level (`debug`, `info`, `warn`, `error`, `fatal` in ascending order). Other report types and logs without a level pass through.                                 |
-| `createRateLimitPlugin({ maxReports, windowMs })` | Admits up to `maxReports` records per fixed window. Both options are positive safe integers.                                                                                                       |
-| `createTagsPlugin(tags)`                          | Appends default tags after per-report tags and keeps the first occurrence of each tag. An empty list leaves tags as supplied.                                                                      |
+Built-in transports send JSON arrays, including single-report requests. Use `serialize(records)` in the transport options to match your endpoint's payload format.
 
-Plugins run in registration order after the reporter's `beforeSend` hook. `reporter.use()` returns a function that unregisters the plugin.
+- `fetchTransport(url, options?)` uses `fetch` in browsers or Node.js. It defaults to `POST` with JSON and accepts `headers`, `method`, `credentials`, `keepalive`, and an injected `fetch`.
+- `wechatTransport(url, options?)` uses `wx.request`. Provide the Mini Program's configured HTTPS endpoint. It defaults to `POST` with JSON and accepts `headers`, `method`, `timeout` in milliseconds, and an injected `request`.
+- `beaconTransport(url, options?)` uses `navigator.sendBeacon`. A `sent` result means the browser accepted the payload for delivery.
+
+For a custom transport, pass a function that receives a non-empty array of records. The function may return `void` or a promise and can throw or reject to fail the batch.
 
 ```ts
-reporter.use(createLogLevelPlugin('warn'));
-reporter.use(createTagsPlugin(['storefront']));
-reporter.use(createRateLimitPlugin({ maxReports: 100, windowMs: 60_000 }));
+const reporter = createReporter({
+  transport: (records) => {
+    for (const record of records) console.info(record.name, record.data);
+  },
+});
 ```
-
-Each rate limiter starts its window when the first record reaches it. Records admitted by the limiter count toward the quota even if a later hook drops them or sending fails. Reports over the limit return `skipped` with the reason `filtered`. Create a separate limiter for each reporter that needs its own quota.
 
 ## License
 

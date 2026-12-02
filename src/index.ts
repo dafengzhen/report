@@ -2,42 +2,41 @@ export { normalizeError } from './core/normalize-error.js';
 export { createReporter } from './core/reporter.js';
 export type {
   AppInfo,
-  BeforeSendHook,
+  BatchOptions,
+  Context,
   LogLevel,
   NormalizedError,
+  Processor,
   Reporter,
   ReporterOptions,
-  ReporterPlugin,
+  ReportErrorOptions,
+  ReportInput,
+  ReportLogOptions,
   ReportOptions,
   ReportRecord,
   ReportResult,
-  ReportTransport,
-  ReportType,
-  RuntimeAdapter,
+  ReportScope,
+  ScopeOptions,
+  Transport,
 } from './core/types.js';
 
-export { createContextPlugin } from './plugins/context.js';
-export { createFilterPlugin } from './plugins/filter.js';
-export { createLogLevelPlugin } from './plugins/log-level.js';
-export { createRateLimitPlugin } from './plugins/rate-limit.js';
-export type { RateLimitPluginOptions } from './plugins/rate-limit.js';
-export { createRedactionPlugin } from './plugins/redaction.js';
-export { createSamplingPlugin } from './plugins/sampling.js';
-export { createTagsPlugin } from './plugins/tags.js';
+export { filter } from './processors/filter.js';
+export { minLevel } from './processors/min-level.js';
+export { rateLimit, type RateLimitOptions } from './processors/rate-limit.js';
+export { redact } from './processors/redact.js';
+export { sample } from './processors/sample.js';
 
-export { createFetchTransport } from './transports/fetch-transport.js';
-
-export type {
-  FetchBatchOptions,
-  FetchInitLike,
-  FetchLike,
-  FetchResponseLike,
-  FetchTransportOptions,
-} from './transports/fetch-transport.js';
-
-export { wechatRequestTransport } from './transports/wechat-request.js';
-export type {
-  WechatRequestLike,
-  WechatRequestOptions,
-  WechatRequestTransportOptions,
-} from './transports/wechat-request.js';
+export { type BeaconOptions, beaconTransport, type SendBeaconLike } from './transports/beacon.js';
+export {
+  type FetchLike,
+  type FetchOptions,
+  type FetchRequest,
+  fetchTransport,
+} from './transports/fetch.js';
+export type { HttpTransportOptions, JsonTransportOptions } from './transports/json.js';
+export {
+  type WechatOptions,
+  type WechatRequest,
+  type WechatRequestLike,
+  wechatTransport,
+} from './transports/wechat.js';
