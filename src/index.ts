@@ -33,7 +33,13 @@ export {
   type FetchRequest,
   fetchTransport,
 } from './transports/fetch.js';
-export type { HttpTransportOptions, JsonTransportOptions } from './transports/json.js';
+export {
+  HttpTransportError,
+  type HttpTransportOptions,
+  type JsonTransportOptions,
+} from './transports/json.js';
+export { limitTransportConcurrency } from './transports/limit-concurrency.js';
+export { retryTransport, type RetryTransportOptions } from './transports/retry.js';
 export {
   type WechatOptions,
   type WechatRequest,

@@ -145,6 +145,18 @@ describe('reporter', () => {
     });
   });
 
+  it('reports context resolution failures and releases capacity for the next submission', async () => {
+    const error = new Error('identity unavailable');
+    const transport = vi.fn<Transport>();
+    const reporter = createReporter({ maxPending: 1, transport });
+    const report = reporter.event('first', { resolveContext: () => Promise.reject(error) });
+
+    await expect(reporter.flush()).rejects.toBe(error);
+    await expect(report).resolves.toMatchObject({ error, status: 'failed' });
+    expect(transport).not.toHaveBeenCalled();
+    await expect(reporter.event('next')).resolves.toMatchObject({ status: 'sent' });
+  });
+
   it('normalizes circular error causes and thrown values', () => {
     const root = new Error('root');
     const child = new Error('child', { cause: root });

@@ -2,12 +2,21 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { FetchLike, SendBeaconLike, WechatRequestLike } from '../index.js';
 
-import { beaconTransport, createReporter, fetchTransport, wechatTransport } from '../index.js';
+import {
+  beaconTransport,
+  createReporter,
+  fetchTransport,
+  HttpTransportError,
+  limitTransportConcurrency,
+  retryTransport,
+  wechatTransport,
+} from '../index.js';
 
 const url = 'https://example.com/reports';
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 describe('fetch transport', () => {
@@ -44,7 +53,10 @@ describe('fetch transport', () => {
     });
 
     const reports = [reporter.event('first'), reporter.event('second')];
-    await expect(reporter.flush()).rejects.toThrow('Report request failed with HTTP 503.');
+    await expect(reporter.flush()).rejects.toMatchObject({
+      message: 'Report request failed with HTTP 503.',
+      status: 503,
+    });
     expect(fetch).toHaveBeenCalledExactlyOnceWith(url, {
       body: 'first,second',
       headers: { 'content-type': 'text/plain' },
@@ -87,7 +99,7 @@ describe('WeChat transport', () => {
     const reporter = createReporter({ transport: wechatTransport(url, { request }) });
 
     await expect(reporter.event('http_error')).resolves.toMatchObject({
-      error: new Error('Report request failed with HTTP 503.'),
+      error: new HttpTransportError(503),
       status: 'failed',
     });
     await expect(reporter.event('network_error')).resolves.toMatchObject({
@@ -125,6 +137,86 @@ describe('WeChat transport', () => {
     });
     expect(JSON.parse(options.data)).toMatchObject([{ name: 'first' }, { name: 'second' }]);
     await expect(Promise.all(reports)).resolves.toMatchObject([
+      { status: 'sent' },
+      { status: 'sent' },
+    ]);
+  });
+});
+
+describe('transport composition', () => {
+  it('retries the same batch while leaving the next WeChat batch queued', async () => {
+    vi.useFakeTimers();
+    const request = vi.fn<WechatRequestLike>();
+    const reporter = createReporter({
+      batch: { maxSize: 2 },
+      transport: limitTransportConcurrency(
+        retryTransport(wechatTransport(url, { request }), { delayMs: 750 }),
+      ),
+    });
+    const reports = ['first', 'second', 'third'].map((name) => reporter.event(name));
+    const flushing = reporter.flush();
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(request).toHaveBeenCalledOnce();
+    const [first] = request.mock.calls[0]!;
+    expect(JSON.parse(first.data)).toMatchObject([{ name: 'first' }, { name: 'second' }]);
+    first.fail({ errMsg: 'request:fail timeout' });
+
+    await vi.advanceTimersByTimeAsync(749);
+    expect(request).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    const [retry] = request.mock.calls[1]!;
+    expect(retry.data).toBe(first.data);
+    expect(request).toHaveBeenCalledTimes(2);
+    retry.success({ statusCode: 204 });
+
+    await vi.advanceTimersByTimeAsync(0);
+    const [next] = request.mock.calls[2]!;
+    expect(JSON.parse(next.data)).toMatchObject([{ name: 'third' }]);
+    next.success({ statusCode: 204 });
+    await flushing;
+    await expect(Promise.all(reports)).resolves.toMatchObject([
+      { status: 'sent' },
+      { status: 'sent' },
+      { status: 'sent' },
+    ]);
+  });
+
+  it.each([400, 408, 429, 503])('applies the default retry policy to HTTP %s', async (status) => {
+    const fetch = vi.fn<FetchLike>().mockResolvedValue({ status });
+    const reporter = createReporter({
+      transport: retryTransport(fetchTransport(url, { fetch }), { delayMs: 0 }),
+    });
+
+    const outcome = await reporter.event('opened');
+    expect(outcome).toMatchObject({ error: new HttpTransportError(status), status: 'failed' });
+    expect(outcome).toHaveProperty('error', expect.any(HttpTransportError));
+    expect(fetch).toHaveBeenCalledTimes(status === 400 ? 1 : 2);
+  });
+
+  it('continues queued deliveries after a failure at a configurable concurrency', async () => {
+    const request = vi.fn<WechatRequestLike>();
+    const reporter = createReporter({
+      transport: limitTransportConcurrency(wechatTransport(url, { request }), 2),
+    });
+    const reports = ['first', 'second', 'third', 'fourth'].map((name) => reporter.event(name));
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+    request.mock.calls[0]![0].success({ statusCode: 400 });
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(3));
+    request.mock.calls[1]![0].success({ statusCode: 204 });
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(4));
+    request.mock.calls[2]![0].success({ statusCode: 204 });
+    request.mock.calls[3]![0].success({ statusCode: 204 });
+
+    expect(request.mock.calls.map(([{ data }]) => JSON.parse(data)[0].name)).toEqual([
+      'first',
+      'second',
+      'third',
+      'fourth',
+    ]);
+    await expect(Promise.all(reports)).resolves.toMatchObject([
+      { status: 'failed' },
+      { status: 'sent' },
       { status: 'sent' },
       { status: 'sent' },
     ]);

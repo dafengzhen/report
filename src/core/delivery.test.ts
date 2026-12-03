@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import type { Transport } from '../index.js';
+import type { Context, ReportResult, Transport } from '../index.js';
 
 import { createReporter } from '../index.js';
 
@@ -77,6 +77,56 @@ describe('report delivery', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it('counts context resolution and in-flight batches toward shared capacity', async () => {
+    vi.useFakeTimers();
+    const identity = deferred();
+    const request = deferred();
+    const onResult = vi.fn<(result: ReportResult) => void>();
+    const transport = vi.fn<Transport>().mockReturnValueOnce(request.promise);
+    const reporter = createReporter({
+      batch: {},
+      context: { region: 'root', service: 'forum' },
+      maxPending: 1,
+      onResult,
+      processors: [(record) => ({ ...record, data: record.context?.actor })],
+      transport,
+    });
+    const child = reporter.child({ context: { region: 'child' } });
+    const accepted = child.event('accepted', {
+      context: { page: 'home', region: 'submission' },
+      async resolveContext() {
+        await identity.promise;
+        return { actor: 'captured', region: 'resolved' };
+      },
+    });
+    const flush = reporter.flush();
+    const skipped = { reason: 'capacity', status: 'skipped' };
+    const resolveContext = vi.fn<() => Context>(() => ({}));
+
+    await expect(reporter.event('overflow', { resolveContext })).resolves.toEqual(skipped);
+    expect(resolveContext).not.toHaveBeenCalled();
+    expect(onResult).toHaveBeenCalledWith(skipped);
+    expect(transport).not.toHaveBeenCalled();
+
+    identity.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(transport).toHaveBeenCalledExactlyOnceWith([
+      expect.objectContaining({
+        context: { actor: 'captured', page: 'home', region: 'resolved', service: 'forum' },
+        data: 'captured',
+      }),
+    ]);
+    expect(transport.mock.calls[0]?.[0][0]).not.toHaveProperty('resolveContext');
+    await expect(child.event('still full')).resolves.toEqual(skipped);
+
+    request.resolve();
+    await flush;
+    await expect(accepted).resolves.toMatchObject({ status: 'sent' });
+    const next = reporter.event('next');
+    await reporter.close();
+    await expect(next).resolves.toMatchObject({ status: 'sent' });
+  });
+
   it('drains concurrently without double sending and reports a failed in-flight batch', async () => {
     const firstRequest = deferred();
     const transport = vi.fn<Transport>().mockReturnValueOnce(firstRequest.promise);
@@ -109,10 +159,11 @@ describe('report delivery', () => {
     await expect(next).resolves.toMatchObject({ status: 'sent' });
   });
 
-  it('validates batch configuration at creation', () => {
+  it('validates batch and capacity configuration at creation', () => {
     const transport = vi.fn<Transport>();
     expect(() => createReporter({ batch: { maxSize: 0 }, transport })).toThrow(RangeError);
     expect(() => createReporter({ batch: { intervalMs: 2 ** 31 }, transport })).toThrow(RangeError);
+    expect(() => createReporter({ maxPending: 0, transport })).toThrow(RangeError);
   });
 
   it('still dispatches valid reports when another report fails processing during flush', async () => {

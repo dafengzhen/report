@@ -9,6 +9,16 @@ export interface JsonTransportOptions {
   serialize?: (records: readonly ReportRecord[]) => string;
 }
 
+export class HttpTransportError extends Error {
+  readonly status: number;
+
+  constructor(status: number) {
+    super(`Report request failed with HTTP ${status}.`);
+    this.name = 'HttpTransportError';
+    this.status = status;
+  }
+}
+
 export function assertUrl(url: string): void {
   if (typeof url !== 'string' || url.trim() === '') {
     throw new TypeError('A transport URL must be a non-empty string.');
@@ -17,7 +27,7 @@ export function assertUrl(url: string): void {
 
 export function checkStatus(status: number): void {
   if (!(status >= 200 && status < 300)) {
-    throw new Error(`Report request failed with HTTP ${status}.`);
+    throw new HttpTransportError(status);
   }
 }
 

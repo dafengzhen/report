@@ -38,6 +38,8 @@ export interface ReporterOptions extends ScopeOptions {
   batch?: BatchOptions;
   enabled?: boolean;
   environment?: string;
+  /** Maximum unfinished submissions across all scopes, including work in delivery. */
+  maxPending?: number;
   /** Observes the outcome of each submission without blocking delivery or flushing. */
   onResult?: (result: ReportResult) => Promise<void> | void;
   /** Runs in order. Returning null filters the report. */
@@ -62,6 +64,8 @@ export interface ReportLogOptions extends ReportOptions {
 
 export interface ReportOptions extends ScopeOptions {
   data?: unknown;
+  /** Resolves additional context during preparation, overriding matching context keys. */
+  resolveContext?: () => Context | Promise<Context>;
 }
 
 export type ReportRecord = Readonly<
@@ -78,7 +82,7 @@ export type ReportResult =
   | { error: Error; id: string; status: 'failed' }
   | { id: string; reason: 'filtered'; status: 'skipped' }
   | { id: string; status: 'sent' }
-  | { id?: never; reason: 'closed' | 'disabled'; status: 'skipped' };
+  | { id?: never; reason: 'capacity' | 'closed' | 'disabled'; status: 'skipped' };
 
 export interface ReportScope {
   child(options: ScopeOptions): ReportScope;
@@ -96,8 +100,9 @@ export interface ScopeOptions {
 /** Delivers a non-empty array. Throw or reject to fail all reports in the batch. */
 export type Transport = (records: readonly ReportRecord[]) => Promise<void> | void;
 
-interface ReportMetadata extends ReportOptions {
+interface ReportMetadata extends ScopeOptions {
   app?: Readonly<AppInfo>;
+  data?: unknown;
   environment?: string;
   id: string;
   name: string;

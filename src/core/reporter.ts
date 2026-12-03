@@ -18,9 +18,12 @@ interface PendingReport {
 }
 
 export function createReporter(options: ReporterOptions): Reporter {
-  const { app, batch, environment, onResult, transport } = options;
+  const { app, batch, environment, maxPending, onResult, transport } = options;
   if (typeof transport !== 'function') {
     throw new TypeError('createReporter requires a transport function.');
+  }
+  if (maxPending !== undefined && (!Number.isSafeInteger(maxPending) || maxPending < 1)) {
+    throw new RangeError('maxPending must be a positive safe integer.');
   }
 
   const delivery = createDelivery(transport, batch);
@@ -48,12 +51,21 @@ export function createReporter(options: ReporterOptions): Reporter {
         observe({ reason: closing ? 'closed' : 'disabled', status: 'skipped' }),
       );
     }
+    if (maxPending !== undefined && pending.size >= maxPending) {
+      return Promise.resolve(observe({ reason: 'capacity', status: 'skipped' }));
+    }
 
     const timestamp = Date.now();
     const id = `r_${timestamp.toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
     const report = { ...input, ...mergeScope(scope, input) };
     const ready = Promise.resolve().then(async () => {
       let outgoing = createRecord(report, { ...metadata, id, timestamp });
+      if (report.resolveContext) {
+        outgoing = {
+          ...outgoing,
+          context: { ...outgoing.context, ...(await report.resolveContext()) },
+        };
+      }
       for (const process of processors) {
         const next = await process(outgoing);
         if (next === null) {
